@@ -22,7 +22,7 @@ class NotificationAudioPlayer {
   }
 
   /**
-   * Play the new order notification sound for EXACTLY 2 seconds only.
+   * Play the new order notification sound continuously for 10 seconds.
    * MUST ONLY be called when a genuinely NEW order is detected.
    */
   public playNewOrderSound() {
@@ -37,21 +37,27 @@ class NotificationAudioPlayer {
       }
 
       if (this.audio) {
+        this.audio.loop = true;
         this.audio.currentTime = 0;
         const playPromise = this.audio.play();
 
         if (playPromise !== undefined) {
           playPromise
             .then(() => {
-              // Enforce exact 2-second playback limit
+              // Enforce exact 10-second playback limit
               this.stopTimer = setTimeout(() => {
                 if (this.audio) {
                   this.audio.pause();
+                  this.audio.loop = false;
                   this.audio.currentTime = 0;
                 }
-              }, 2000);
+                this.stopTimer = null;
+              }, 10000);
             })
             .catch((err) => {
+              if (this.audio) {
+                this.audio.loop = false;
+              }
               console.warn("Audio autoplay blocked by browser policy:", err);
             });
         }
