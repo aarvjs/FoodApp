@@ -159,7 +159,7 @@ export const OrderNotificationProvider: React.FC<{
             // Mark order as processed immediately
             markOrderAsProcessed(newOrder.id);
 
-            // 1. Play 10-Second MP3 Sound Alert
+            // 1. Play 2-Second MP3 Sound Alert
             notificationAudio.playNewOrderSound();
 
             // 2. Resolve branch name
