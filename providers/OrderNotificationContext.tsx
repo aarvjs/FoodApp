@@ -36,6 +36,11 @@ const OrderNotificationContext = createContext<OrderNotificationContextType | un
 
 const PROCESSED_IDS_STORAGE_KEY = "food_admin_processed_order_ids_v1";
 const NOTIFICATIONS_STORAGE_KEY = "food_admin_order_notifications_v1";
+const ACTIVE_ALERT_IDS_STORAGE_PREFIX = "food_admin_active_alert_order_ids_v1";
+
+const isOrderAwaitingAcceptance = (status?: string): boolean => {
+  return (status || "").toString().trim().toUpperCase() === "PENDING";
+};
 
 export const OrderNotificationProvider: React.FC<{
   children: React.ReactNode;
@@ -45,15 +50,24 @@ export const OrderNotificationProvider: React.FC<{
   const router = useRouter();
   const selectedBranchId = useStore((state) => state.selectedBranchId);
   const branches = useStore((state) => state.branches);
+  const branchesRef = useRef(branches);
+
+  useEffect(() => {
+    branchesRef.current = branches;
+  }, [branches]);
 
   const [notifications, setNotifications] = useState<OrderNotificationItem[]>([]);
   const isInitialLoadRef = useRef<boolean>(true);
+  const hadUserRef = useRef<boolean>(false);
   const processedOrderIdsRef = useRef<Set<string>>(new Set());
+  const activeAlertOrderIdsRef = useRef<Set<string>>(new Set());
+
+  const activeAlertStorageKey = `${ACTIVE_ALERT_IDS_STORAGE_PREFIX}_${role}`;
 
   // Branch ID for Branch Manager
   const managerBranchId = user?.assignedBranchId || user?.branchId;
 
-  // Load persisted processed order IDs and saved notifications on mount
+  // Load persisted processed order IDs, saved notifications, and active alert IDs on mount
   useEffect(() => {
     try {
       const storedProcessed = localStorage.getItem(PROCESSED_IDS_STORAGE_KEY);
@@ -71,10 +85,22 @@ export const OrderNotificationProvider: React.FC<{
           setNotifications(parsed);
         }
       }
+
+      const storedActiveAlerts = localStorage.getItem(activeAlertStorageKey);
+      if (storedActiveAlerts) {
+        const parsed = JSON.parse(storedActiveAlerts);
+        if (Array.isArray(parsed)) {
+          activeAlertOrderIdsRef.current = new Set(parsed);
+        }
+      }
     } catch (e) {
       console.warn("Error restoring notification state from localStorage:", e);
     }
-  }, []);
+
+    return () => {
+      notificationAudio.cleanup();
+    };
+  }, [activeAlertStorageKey]);
 
   // Save notifications to localStorage whenever state updates
   const updateNotifications = (newNotifs: OrderNotificationItem[]) => {
@@ -97,9 +123,34 @@ export const OrderNotificationProvider: React.FC<{
     }
   };
 
+  const userId = user?.id;
+
   // Real-time Firestore Listener for New Orders
   useEffect(() => {
-    if (!user) return;
+    const saveActiveAlertIds = () => {
+      try {
+        const arrayToSave = Array.from(activeAlertOrderIdsRef.current);
+        if (arrayToSave.length === 0) {
+          localStorage.removeItem(activeAlertStorageKey);
+        } else {
+          localStorage.setItem(activeAlertStorageKey, JSON.stringify(arrayToSave));
+        }
+      } catch (e) {
+        console.warn("Failed to persist active alert order IDs:", e);
+      }
+    };
+
+    if (!userId) {
+      if (hadUserRef.current) {
+        activeAlertOrderIdsRef.current.clear();
+        saveActiveAlertIds();
+        hadUserRef.current = false;
+      }
+      notificationAudio.cleanup();
+      return;
+    }
+
+    hadUserRef.current = true;
 
     let ordersQuery;
     if (role === "branchManager") {
@@ -113,71 +164,101 @@ export const OrderNotificationProvider: React.FC<{
       ordersQuery = collection(db, "orders");
     }
 
+    notificationAudio.ensureUnlockListeners();
     isInitialLoadRef.current = true;
 
     const unsubscribe = onSnapshot(
       ordersQuery,
       (snapshot) => {
-        const currentOrders: Order[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data()
-        } as Order));
+        const currentOrdersMap = new Map<string, Order>();
+        snapshot.docs.forEach((docSnap) => {
+          currentOrdersMap.set(docSnap.id, {
+            id: docSnap.id,
+            ...docSnap.data()
+          } as Order);
+        });
 
         if (isInitialLoadRef.current) {
           // On initial load, mark all existing orders as seen/processed
-          currentOrders.forEach((ord) => {
-            if (ord.id) {
-              processedOrderIdsRef.current.add(ord.id);
-            }
+          currentOrdersMap.forEach((_ord, id) => {
+            processedOrderIdsRef.current.add(id);
           });
           try {
             const arrayToSave = Array.from(processedOrderIdsRef.current).slice(-500);
             localStorage.setItem(PROCESSED_IDS_STORAGE_KEY, JSON.stringify(arrayToSave));
           } catch (e) {}
 
+          // Reconcile any persisted alert IDs against actual persisted Firestore status:
+          // Never start/resume sound for orders that are already accepted, rejected, cancelled, or missing.
+          for (const alertId of Array.from(activeAlertOrderIdsRef.current)) {
+            const existingOrder = currentOrdersMap.get(alertId);
+            const belongsToScope =
+              role !== "branchManager" ||
+              !managerBranchId ||
+              existingOrder?.branchId === managerBranchId;
+            if (!existingOrder || !belongsToScope || !isOrderAwaitingAcceptance(existingOrder.status)) {
+              activeAlertOrderIdsRef.current.delete(alertId);
+            }
+          }
+          saveActiveAlertIds();
+          notificationAudio.syncActiveOrders(activeAlertOrderIdsRef.current);
+
           isInitialLoadRef.current = false;
           return;
         }
 
-        // Process doc changes for genuinely NEW orders
+        // Process doc changes for newly added orders and real-time status updates
         snapshot.docChanges().forEach((change) => {
+          const changedOrder = { id: change.doc.id, ...change.doc.data() } as Order;
+          if (!changedOrder.id) return;
+
+          if (change.type === "removed") {
+            activeAlertOrderIdsRef.current.delete(changedOrder.id);
+            return;
+          }
+
+          if (change.type === "modified") {
+            if (!isOrderAwaitingAcceptance(changedOrder.status)) {
+              activeAlertOrderIdsRef.current.delete(changedOrder.id);
+            }
+            return;
+          }
+
           if (change.type === "added") {
-            const newOrder = { id: change.doc.id, ...change.doc.data() } as Order;
-
-            if (!newOrder.id) return;
-
             // DUPLICATE PROTECTION: Ensure order ID hasn't been processed yet
-            if (processedOrderIdsRef.current.has(newOrder.id)) {
+            if (processedOrderIdsRef.current.has(changedOrder.id)) {
               return;
             }
 
             // Role / Branch Filtering Check
-            if (role === "branchManager" && managerBranchId && newOrder.branchId !== managerBranchId) {
+            if (role === "branchManager" && managerBranchId && changedOrder.branchId !== managerBranchId) {
               return;
             }
 
             // Mark order as processed immediately
-            markOrderAsProcessed(newOrder.id);
+            markOrderAsProcessed(changedOrder.id);
 
-            // 1. Play 2-Second MP3 Sound Alert
-            notificationAudio.playNewOrderSound();
+            // 1. Trigger repeated alert sound only if order is awaiting acceptance
+            if (isOrderAwaitingAcceptance(changedOrder.status)) {
+              activeAlertOrderIdsRef.current.add(changedOrder.id);
+            }
 
             // 2. Resolve branch name
-            const foundBranch = branches.find((b) => b.id === newOrder.branchId);
-            const branchNameStr = newOrder.branchName || foundBranch?.name || foundBranch?.branchName || "Main Branch";
+            const foundBranch = branchesRef.current.find((b) => b.id === changedOrder.branchId);
+            const branchNameStr = changedOrder.branchName || foundBranch?.name || foundBranch?.branchName || "Main Branch";
 
             // 3. Create Notification Item
             const notifItem: OrderNotificationItem = {
-              id: `notif_${newOrder.id}_${Date.now()}`,
-              orderId: newOrder.id,
-              orderNumber: newOrder.orderNumber || newOrder.id.slice(0, 8),
-              customerName: newOrder.customerName || "Guest Customer",
-              totalAmount: newOrder.totalAmount || 0,
-              branchId: newOrder.branchId || "",
+              id: `notif_${changedOrder.id}_${Date.now()}`,
+              orderId: changedOrder.id,
+              orderNumber: changedOrder.orderNumber || changedOrder.id.slice(0, 8),
+              customerName: changedOrder.customerName || "Guest Customer",
+              totalAmount: changedOrder.totalAmount || 0,
+              branchId: changedOrder.branchId || "",
               branchName: branchNameStr,
-              paymentMethod: newOrder.paymentMethod || "COD",
-              paymentStatus: newOrder.paymentStatus || "PENDING",
-              createdAt: newOrder.createdAt || new Date().toISOString(),
+              paymentMethod: changedOrder.paymentMethod || "COD",
+              paymentStatus: changedOrder.paymentStatus || "PENDING",
+              createdAt: changedOrder.createdAt || new Date().toISOString(),
               read: false
             };
 
@@ -200,6 +281,16 @@ export const OrderNotificationProvider: React.FC<{
             }
           }
         });
+
+        // Reconcile active ringing orders against Firestore truth so accepted/rejected/cancelled orders stop immediately
+        for (const alertId of Array.from(activeAlertOrderIdsRef.current)) {
+          const liveOrder = currentOrdersMap.get(alertId);
+          if (!liveOrder || !isOrderAwaitingAcceptance(liveOrder.status)) {
+            activeAlertOrderIdsRef.current.delete(alertId);
+          }
+        }
+        saveActiveAlertIds();
+        notificationAudio.syncActiveOrders(activeAlertOrderIdsRef.current);
       },
       (err) => {
         console.warn("Order Notification Listener Error:", err);
@@ -208,8 +299,9 @@ export const OrderNotificationProvider: React.FC<{
 
     return () => {
       unsubscribe();
+      notificationAudio.cleanup();
     };
-  }, [user, role, managerBranchId, branches]);
+  }, [userId, role, managerBranchId, activeAlertStorageKey]);
 
   const markAsRead = (id: string) => {
     setNotifications((prev) => {
@@ -239,6 +331,7 @@ export const OrderNotificationProvider: React.FC<{
   };
 
   const requestBrowserNotificationPermission = () => {
+    notificationAudio.unlockAudio();
     if (typeof window !== "undefined" && "Notification" in window) {
       Notification.requestPermission();
     }
