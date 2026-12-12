@@ -28,7 +28,7 @@ class NotificationAudioPlayer {
   private initAudio() {
     try {
       if (!this.audio) {
-        this.audio = new Audio("/sounds/new-order.mp3");
+        this.audio = new Audio("/sounds/mixkit-facility-alarm-sound-999.wav");
         this.audio.preload = "auto";
         this.audio.loop = true;
         this.audio.addEventListener("ended", this.handleAudioEnded);
